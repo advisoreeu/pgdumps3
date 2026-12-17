@@ -1,4 +1,4 @@
-FROM golang:1.25-alpine3.23
+FROM golang:1.27.5-alpine3.24
 
 # Install PostgreSQL clients (match Dockerfile / postgres.go HighestVersion)
 RUN apk add --no-cache \
@@ -8,10 +8,9 @@ RUN apk add --no-cache \
     make \
     git
 
-# Install air for hot reload (v1.66.0 is the latest release supporting Go 1.25;
-# newer air requires Go >= 1.26)
+# Install air for hot reload
 RUN mkdir /app &&\
-    go install github.com/air-verse/air@v1.66.0
+    go install github.com/air-verse/air@v1.67.7
 
 WORKDIR /app
 
