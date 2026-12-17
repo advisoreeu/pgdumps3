@@ -12,7 +12,7 @@ jobs:
   test:
     strategy:
       matrix:
-        go-version: ['1.25']
+        go-version: ['1.27']
         os: [ubuntu-24.04 , ubuntu-24.04-arm]
     runs-on: ${{ matrix.os }}
 
@@ -33,7 +33,7 @@ jobs:
 
     # https://github.com/testcontainers/testcontainers-go/pull/2482 until this is merged
     - name: Fetch required Docker Images
-      run: docker pull alpine:3.23 && docker pull golang:1.26.0-alpine3.23
+      run: docker pull alpine:3.23 && docker pull golang:1.27.5-alpine3.24
 
     - name: Run e2e tests
       run: cd tests/e2e && go test -v -race -coverprofile=coverage.out ./...
