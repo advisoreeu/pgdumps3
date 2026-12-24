@@ -4,7 +4,9 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"maps"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -13,6 +15,7 @@ import (
 	"github.com/minio/minio-go/v7/pkg/credentials"
 	"github.com/stretchr/testify/require"
 	"github.com/testcontainers/testcontainers-go"
+	"github.com/testcontainers/testcontainers-go/exec"
 	"github.com/testcontainers/testcontainers-go/modules/postgres"
 	"github.com/testcontainers/testcontainers-go/network"
 	"github.com/testcontainers/testcontainers-go/wait"
@@ -153,6 +156,31 @@ func testE2E(t *testing.T, postgresImage string) {
 	key, err := e2e.ExtractBackupFilename(r, s3Name+":8333")
 	require.NoError(t, err)
 
+	// No more dumps from here on.
+	require.NoError(t, dumperContainer.Terminate(ctx))
+
+	before := listObjects(ctx, t, s3Client, bucketName)
+	require.NotEmpty(t, before)
+
+	runSQL(ctx, t, postgresSourceContainer, "create role reader login password 'reader'")
+
+	failingDump := dumper
+	failingDump.Env = maps.Clone(dumper.Env)
+	failingDump.Env["DB_USER"] = "reader" // may not read the tables
+	failingDump.Env["DB_PASSWORD"] = "reader"
+	failingDump.Env["CRON_SCHEDULE"] = "@yearly"
+	failingDump.Env["BACKUP_BEFORE_SHUTDOWN"] = "true"
+	failingDump.WaitingFor = wait.ForLog("cron scheduler started")
+
+	failingDumpContainer, err := testcontainers.GenericContainer(ctx, failingDump)
+	testcontainers.CleanupContainer(t, failingDumpContainer)
+	require.NoError(t, err)
+
+	stopTimeout := time.Minute
+	require.NoError(t, failingDumpContainer.Stop(ctx, &stopTimeout))
+	require.Contains(t, readLogs(ctx, t, failingDumpContainer), "backup failed")
+	require.Equal(t, before, listObjects(ctx, t, s3Client, bucketName), "a failed dump leaves a file behind")
+
 	postgresDestContainer, err := postgres.Run(ctx,
 		postgresImage,
 		postgres.WithInitScripts(filepath.Join("..", "postgres-initdb.d", "pgbench.sh")),
@@ -202,16 +230,92 @@ func testE2E(t *testing.T, postgresImage string) {
 		},
 	}
 
+	// Somebody is still connected, so the database cannot be replaced.
+	disconnected := make(chan error, 1)
+
+	go func() {
+		_, _, execErr := postgresDestContainer.Exec(ctx, []string{"psql", "-U", "postgres", "-c", "select pg_sleep(600)"})
+		disconnected <- execErr
+	}()
+
+	const connected = "select count(*) from pg_stat_activity where query = 'select pg_sleep(600)'"
+
+	require.Eventually(t, func() bool {
+		return runSQL(ctx, t, postgresDestContainer, connected) == "1"
+	}, time.Minute, time.Second)
+
+	failingRestore := restore
+	failingRestore.WaitingFor = wait.ForExit().WithExitTimeout(time.Minute)
+
+	failingRestoreContainer, err := testcontainers.GenericContainer(ctx, failingRestore)
+	testcontainers.CleanupContainer(t, failingRestoreContainer)
+	require.NoError(t, err)
+
+	logs := readLogs(ctx, t, failingRestoreContainer)
+	require.NotContains(t, logs, "successfully restored database")
+	require.Contains(t, logs, "is being accessed by other users")
+
+	state, err := failingRestoreContainer.State(ctx)
+	require.NoError(t, err)
+	require.NotZero(t, state.ExitCode)
+
+	runSQL(ctx, t, postgresDestContainer,
+		"select pg_terminate_backend(pid) from pg_stat_activity where query = 'select pg_sleep(600)'")
+	require.NoError(t, <-disconnected)
+	runSQL(ctx, t, postgresDestContainer, "create table not_in_the_dump ()")
+
 	restoreContainer, err := testcontainers.GenericContainer(ctx, restore)
 
 	testcontainers.CleanupContainer(t, restoreContainer)
 	require.NoError(t, err)
 
-	r, err = restoreContainer.Logs(ctx)
+	fmt.Println(readLogs(ctx, t, restoreContainer))
+	require.Equal(t, "t", runSQL(ctx, t, postgresDestContainer, "select to_regclass('not_in_the_dump') is null"))
+	require.Equal(t,
+		runSQL(ctx, t, postgresSourceContainer, "select count(*) from pgbench_accounts"),
+		runSQL(ctx, t, postgresDestContainer, "select count(*) from pgbench_accounts"),
+	)
+}
+
+// runSQL returns what psql prints for one statement.
+func runSQL(ctx context.Context, t *testing.T, container testcontainers.Container, statement string) string {
+	t.Helper()
+
+	code, output, err := container.Exec(ctx,
+		[]string{"psql", "-U", "postgres", "-At", "-v", "ON_ERROR_STOP=1", "-c", statement},
+		exec.Multiplexed(),
+	)
 	require.NoError(t, err)
 
-	logs, err := io.ReadAll(r)
+	text, err := io.ReadAll(output)
+	require.NoError(t, err)
+	require.Zero(t, code, string(text))
+
+	return strings.TrimSpace(string(text))
+}
+
+func readLogs(ctx context.Context, t *testing.T, container testcontainers.Container) string {
+	t.Helper()
+
+	reader, err := container.Logs(ctx)
 	require.NoError(t, err)
 
-	fmt.Println(string(logs))
+	logs, err := io.ReadAll(reader)
+	require.NoError(t, err)
+
+	return string(logs)
+}
+
+func listObjects(ctx context.Context, t *testing.T, client *minio.Client, bucket string) []string {
+	t.Helper()
+
+	var keys []string
+
+	for object := range client.ListObjects(ctx, bucket, minio.ListObjectsOptions{Recursive: true}) {
+		require.NoError(t, object.Err)
+
+		keys = append(keys, object.Key)
+	}
+
+	return keys
 }
