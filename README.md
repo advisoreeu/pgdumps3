@@ -78,6 +78,10 @@ If `RESTORE_KEY` is set, `pgdumps3` will:
 2. Restore it into the configured PostgreSQL database.
 3. Exit immediately without running scheduled backups.
 
+The restore replaces the whole database, so stop everything that is connected to it first, and create the roles that own
+its objects on a new server. It stops at the first error, logs what PostgreSQL said and exits with a non-zero code. The
+database may then be missing or incomplete: remove the cause and restore again.
+
 ### Cron Schedule Examples
 
 | Cron Expression | Description                                     |

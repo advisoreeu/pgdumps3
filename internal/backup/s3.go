@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -107,21 +108,16 @@ func PgDumpToS3(
 	errChan := make(chan error, 1)
 
 	go func() {
-		defer func() {
-			if err := writer.Close(); err != nil {
-				slog.Error("failed to close writer", "error", err)
-			}
-		}()
-
-		if err := cmd.Run(); err != nil {
+		err := cmd.Run()
+		if err != nil {
 			slog.Error("pg_dump failed", "error", err, "stderr", stderrBuf.String())
-
-			errChan <- err
-
-			return
+			err = fmt.Errorf("pg_dump command failed: %w", err)
 		}
 
-		errChan <- nil
+		// With an error the upload fails too and leaves no truncated dump behind. Without one this is the end of the file.
+		_ = writer.CloseWithError(err)
+
+		errChan <- err
 	}()
 
 	//nolint:staticcheck // SA1019: TODO migrate to feature/s3/transfermanager
@@ -139,7 +135,7 @@ func PgDumpToS3(
 	if err != nil {
 		if cmd.Process != nil {
 			killErr := cmd.Process.Kill()
-			if killErr != nil {
+			if killErr != nil && !errors.Is(killErr, os.ErrProcessDone) {
 				slog.Error("failed to kill pg_dump process", "error", killErr)
 			}
 		}
@@ -148,7 +144,7 @@ func PgDumpToS3(
 	}
 
 	if err := <-errChan; err != nil {
-		return 0, fmt.Errorf("pg_dump command failed: %w", err)
+		return 0, err
 	}
 
 	uploaded := counter.count.Load()
@@ -220,21 +216,21 @@ func Restore(
 		"-U", config.DBUser,
 		"-d", "template1", // use safe DB for --create dumps
 		"--no-password",
+		"-v", "ON_ERROR_STOP=1", // without it psql goes on after an error and exits with 0
 	)
 	cmd.Env = append(cmd.Environ(), fmt.Sprintf("PGPASSWORD=%s", config.DBPassword))
 	cmd.Stdin = gzr
 
 	var stderrBuf bytes.Buffer
 
+	cmd.Stderr = &stderrBuf
 	if config.LogLevel == "debug" {
-		cmd.Stderr = os.Stderr
-	} else {
-		cmd.Stderr = &stderrBuf
+		cmd.Stderr = io.MultiWriter(os.Stderr, &stderrBuf)
 	}
 
 	if runErr := cmd.Run(); runErr != nil {
 		if err == nil {
-			err = fmt.Errorf("psql restore failed: %w", runErr)
+			err = fmt.Errorf("psql restore failed: %w, stderr: %s", runErr, stderrBuf.String())
 		} else {
 			err = fmt.Errorf("%w; psql restore failed: %v", err, runErr)
 		}
